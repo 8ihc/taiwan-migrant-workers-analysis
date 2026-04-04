@@ -124,9 +124,7 @@ df_detail %>% distinct(統計期) %>% View
 
 ```
 
-
 ## Plot
-
 
 ```{r}
 
@@ -221,10 +219,380 @@ ggsave("df_detail_facet.png",
        dpi = 150)
 ```
 
+# 失聯移工
+
+## Data Wrangling
+
+Data source:
+[移民署](https://www.immigration.gov.tw/5385/7344/7350/8943/?alias=settledown)
+
+### 批次載資料
+
+```{r}
+
+# 批次載資料
+library(rvest)
+
+page <- read_html("https://www.immigration.gov.tw/5385/7344/7350/8943/?alias=settledown")
+
+links <- page %>%
+    html_nodes("a") %>%
+    html_attr("href") %>%
+    .[str_detect(., "\\.xls$")] %>%
+    paste0("https://www.immigration.gov.tw", .)
+
+head(links)
+length(links)
+
+# 因為資料格式不一，所以只下載 109 年（含）後的
+links_filtered <- links[str_detect(links, 
+    "109|110|111|112|113|114|115")]
+
+str_extract(links_filtered, "\\d{5}\\.xls")
+length(links_filtered)
+
+# 看看篩選到的檔案名稱
+str_extract(links_filtered, "統計表\\d+")
+
+# 移除 NA，只保留有效連結
+# 同時排除誤抓的 106 年檔案
+links_clean <- links_filtered %>%
+    .[!is.na(str_extract(., "\\d{5}\\.xls"))] %>%  # 移除 NA
+    .[str_detect(., "109\\d{2}|110\\d{2}|111\\d{2}|112\\d{2}|113\\d{2}|114\\d{2}|115\\d{2}")]
+
+length(links_clean)
+str_extract(links_clean, "\\d{5}\\.xls")
+
+# 建立存放資料夾
+dir.create("C:/Users/8ihc8/Desktop/TW_migrant_workers/data/immigration", 
+           recursive = TRUE,
+           showWarnings = FALSE)
+
+# 批次下載
+for (url in links_clean) {
+    
+    filename <- str_extract(url, "\\d{5}\\.xls")
+    dest <- paste0("C:/Users/8ihc8/Desktop/TW_migrant_workers/data/immigration/", filename)
+    
+    if (!file.exists(dest)) {
+        tryCatch({
+            download.file(url, dest, mode = "wb", quiet = TRUE)
+            Sys.sleep(0.5)
+        }, error = function(e) {
+            message("下載失敗：", url)
+        })
+    }
+}
+
+length(list.files("C:/Users/8ihc8/Desktop/TW_migrant_workers/data/immigration/"))
+
+```
+
+### 統一資料格式 for 失聯移工 依職業別 歷年按月分 不分國籍與性別
+
+```{r}
+library(readxl) 
+
+read_immigration <- function(filepath) {
+    
+    ym <- str_extract(filepath, "\\d{5}")
+    year_roc <- as.integer(str_sub(ym, 1, 3))
+    month <- as.integer(str_sub(ym, 4, 5))
+    year <- year_roc + 1911
+    
+    df <- read_excel(filepath, col_names = FALSE)
+    
+    # 第6列是職業類別表頭，第19列是總計
+    col_names <- as.character(df[6, ])
+    total_row <- df[19, ]
+    
+    get_val <- function(pattern) {
+    col_idx <- which(str_detect(col_names, pattern))
+    if (length(col_idx) == 0) return(0)
+    as.numeric(total_row[[col_idx[1]]])
+    }
+
+    caregiver     <- get_val("看護工")
+    domestic      <- get_val("家庭幫傭")
+    manufacturing <- get_val("製造業")
+    construction  <- get_val("營造業")
+    fishery       <- get_val("漁工")
+    total         <- get_val("總計")
+
+    # 農業類：新舊格式都抓，加總
+    agriculture <- get_val("農、林、牧") + 
+        get_val("外展農務") + 
+        get_val("乳牛飼育") + 
+        get_val("農務技工")
+
+    # 其他 = 總計 - 五大類
+    other <- total - caregiver - domestic - manufacturing - construction - fishery - agriculture
+    
+    # 這行之前漏掉了
+    tibble(
+        year          = year,
+        month         = month,
+        total         = total,
+        caregiver     = caregiver,
+        domestic      = domestic,
+        manufacturing = manufacturing,
+        construction  = construction,
+        fishery       = fishery,
+        agriculture   = agriculture,
+        other         = other
+    )
+}
+
+# 先測試三個檔案
+test_files <- c(
+    "C:/Users/8ihc8/Desktop/TW_migrant_workers/data/immigration/10901.xls",
+    "C:/Users/8ihc8/Desktop/TW_migrant_workers/data/immigration/11101.xls",
+    "C:/Users/8ihc8/Desktop/TW_migrant_workers/data/immigration/11401.xls"
+)
+
+map_dfr(test_files, read_immigration)
+
+all_files <- list.files(
+    "C:/Users/8ihc8/Desktop/TW_migrant_workers/data/immigration/",
+    full.names = TRUE
+) %>% sort()
+
+df_immigration <- map_dfr(all_files, read_immigration)
+
+# 確認結果
+glimpse(df_immigration)
+nrow(df_immigration)  # 應該是 74
+
+View(df_immigration)
+```
+
+### 統一資料格式 for 失聯移工 依國籍 歷年按月分 不分職業與性別
+
+```{r}
+read_immigration_nationality <- function(filepath) {
+    
+    ym <- str_extract(filepath, "\\d{5}")
+    year_roc <- as.integer(str_sub(ym, 1, 3))
+    month <- as.integer(str_sub(ym, 4, 5))
+    year <- year_roc + 1911
+    
+    df <- read_excel(filepath, col_names = FALSE)
+    
+    # 最後一欄是總計
+    last_col <- ncol(df)
+    
+    # 男女合計
+    get_nationality <- function(row_male, row_female) {
+        male   <- as.numeric(df[[last_col]][row_male])
+        female <- as.numeric(df[[last_col]][row_female])
+        sum(c(male, female), na.rm = TRUE)
+    }
+    
+    tibble(
+        year        = year,
+        month       = month,
+        indonesia   = get_nationality(7, 8),
+        vietnam     = get_nationality(9, 10),
+        philippines = get_nationality(11, 12),
+        thailand    = get_nationality(13, 14),
+        malaysia    = get_nationality(15, 16),
+        total       = as.numeric(df[[last_col]][19])
+    )
+}
+
+# 先測試三個檔案
+map_dfr(test_files, read_immigration_nationality)
+
+df_immigration_nationality <- map_dfr(all_files, read_immigration_nationality)
+
+# 確認有沒有問題
+df_immigration_nationality %>%
+    filter(is.na(total) | total < 0)
+
+glimpse(df_immigration_nationality)
+View(df_immigration_nationality)
+```
+
+### 統一資料格式 for 失聯移工 女性看護工X國籍 歷年按月分
+
+```{r}
+read_immigration_caregiver_female <- function(filepath) {
+    
+    ym <- str_extract(filepath, "\\d{5}")
+    year_roc <- as.integer(str_sub(ym, 1, 3))
+    month <- as.integer(str_sub(ym, 4, 5))
+    year <- year_roc + 1911
+    
+    df <- read_excel(filepath, col_names = FALSE)
+    
+    col_names <- as.character(df[6, ])
+    caregiver_col <- which(str_detect(col_names, "看護工"))
+    if (length(caregiver_col) == 0) return(NULL)
+    
+    get_val <- function(row) {
+        as.numeric(df[[caregiver_col[1]]][row])
+    }
+    
+    tibble(
+        year        = year,
+        month       = month,
+        indonesia   = get_val(8),   # 印尼女
+        vietnam     = get_val(10),  # 越南女
+        philippines = get_val(12),  # 菲律賓女
+        thailand    = get_val(14)   # 泰國女
+    )
+}
+
+# 先測試三個檔案
+map_dfr(test_files, read_immigration_caregiver_female)
+
+df_caregiver_female <- map_dfr(all_files, read_immigration_caregiver_female)
+
+# 轉長表畫圖
+df_caregiver_female_long <- df_caregiver_female %>%
+    mutate(date = as.Date(paste0(year, "-", month, "-01"))) %>%
+    select(date, indonesia, vietnam, philippines, thailand) %>%
+    pivot_longer(
+        cols = -date,
+        names_to = "nationality",
+        values_to = "n"
+    )
+```
+
+## Plot
+
+### 失聯移工 依職業別 歷年按月分 不分國籍與性別
+
+```{r}
+df_immigration_long <- df_immigration %>%
+    mutate(date = as.Date(paste0(year, "-", month, "-01"))) %>%
+    select(date, caregiver, manufacturing, construction, 
+           fishery, agriculture, other) %>%
+    pivot_longer(
+        cols = -date,
+        names_to = "category",
+        values_to = "n"
+    ) %>%
+    mutate(category = factor(category, 
+                             levels = c("manufacturing", "caregiver", 
+                                        "construction", "fishery",
+                                        "agriculture", "other")))
+
+# install.packages("plotly")
+library(plotly)
+
+plot_ly(df_immigration_long,
+        x = ~date,
+        y = ~n,
+        color = ~category,
+        type = "scatter",
+        mode = "none",
+        stackgroup = "one",
+        fill = "tonexty") %>%
+    layout(
+        title = "2020-2026年 失聯移工人數趨勢（按職業）",
+        xaxis = list(title = ""),
+        yaxis = list(title = ""),
+        legend = list(title = list(text = "職業別"))
+    )
+```
+
+### 失聯移工 依國籍 歷年按月分 不分職業與性別
+
+```{r}
+df_nationality_long <- df_immigration_nationality %>%
+    mutate(date = as.Date(paste0(year, "-", month, "-01"))) %>%
+    select(date, indonesia, vietnam, philippines, thailand, malaysia) %>%
+    pivot_longer(
+        cols = -date,
+        names_to = "nationality",
+        values_to = "n"
+    ) %>%
+    mutate(nationality = factor(nationality,
+                                levels = c("vietnam", "indonesia", 
+                                           "philippines", "thailand", 
+                                           "malaysia")))
+
+plot_ly(df_nationality_long,
+        x = ~date,
+        y = ~n,
+        color = ~nationality,
+        type = "scatter",
+        mode = "none",
+        stackgroup = "one",
+        fill = "tonexty") %>%
+    layout(
+        title = "2020-2026年 失聯移工人數趨勢（按國籍）",
+        xaxis = list(title = ""),
+        yaxis = list(title = ""),
+        legend = list(title = list(text = "國籍"))
+    )
+```
+
+```{r}
+plot_ly(df_nationality_long,
+        x = ~date,
+        y = ~n,
+        color = ~nationality,
+        type = "scatter",
+        mode = "lines",
+        hovertemplate = ~paste0(
+            format(date, "%Y年%m月"), "<br>",
+            nationality, ": ",
+            scales::comma(n), " 人<extra></extra>"
+        )) %>%
+    layout(
+        title = "2020-2026年 失聯移工人數趨勢（按國籍）",
+        xaxis = list(title = ""),
+        yaxis = list(title = ""),
+        legend = list(title = list(text = "國籍"))
+    )
+```
+
+### 失聯移工 女性看護工X國籍 歷年按月分
+
+```{r}
+plot_ly(df_caregiver_female_long %>% filter(nationality != "total"),
+        x = ~date,
+        y = ~n,
+        color = ~nationality,
+        type = "scatter",
+        mode = "none",
+        stackgroup = "one",
+        fill = "tonexty") %>%
+    layout(
+        title = "2020-2026年 女性看護工失聯人數（按國籍）",
+        xaxis = list(title = ""),
+        yaxis = list(title = ""),
+        legend = list(title = list(text = "國籍"))
+    )
+```
+
+```{r}
+plot_ly(df_caregiver_female_long,
+        x = ~date,
+        y = ~n,
+        color = ~nationality,
+        type = "scatter",
+        mode = "lines") %>%
+    layout(
+        title = "2020-2026年 女性看護工失聯人數（按國籍）",
+        xaxis = list(title = ""),
+        yaxis = list(title = ""),
+        legend = list(title = list(text = "國籍"))
+    )
+```
+
+
 ## Make news report
 
-1.  
 
-    ::: {#1-5-1}
-    
-    :::
+### 失聯移工
+
+1.  失聯移工總數持續上升，2026年已接近 10 萬
+2.  越南人最多，這跟報導者一致
+3.  製造業最多，這跟報導者一致
+4.  看護工失聯人數第二高，女性失聯看護工主要來自印尼、其次越南
+
+
+### 中階技術人力
