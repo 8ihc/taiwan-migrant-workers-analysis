@@ -33,7 +33,7 @@ library(stringr)
 font_add_google("Noto Sans TC", "NotoSans")
 showtext_auto()
 
-raw <- read_csv("data/103-114_歷年_開放項目細項_不分國籍.csv",
+raw <- read_csv("data/勞動部_103_114_歷年_開放項目細項_不分國籍.csv",
                 locale = locale(encoding = "Big5"))
 str(raw)
 
@@ -426,8 +426,11 @@ read_immigration_caregiver_female <- function(filepath) {
     df <- read_excel(filepath, col_names = FALSE)
     
     col_names <- as.character(df[6, ])
+    
     caregiver_col <- which(str_detect(col_names, "看護工"))
-    if (length(caregiver_col) == 0) return(NULL)
+    
+    if (length(caregiver_col) == 0)
+        return(NULL)
     
     get_val <- function(row) {
         as.numeric(df[[caregiver_col[1]]][row])
@@ -436,9 +439,12 @@ read_immigration_caregiver_female <- function(filepath) {
     tibble(
         year        = year,
         month       = month,
-        indonesia   = get_val(8),   # 印尼女
-        vietnam     = get_val(10),  # 越南女
-        philippines = get_val(12),  # 菲律賓女
+        indonesia   = get_val(8),
+        # 印尼女
+        vietnam     = get_val(10),
+        # 越南女
+        philippines = get_val(12),
+        # 菲律賓女
         thailand    = get_val(14)   # 泰國女
     )
 }
@@ -447,6 +453,8 @@ read_immigration_caregiver_female <- function(filepath) {
 map_dfr(test_files, read_immigration_caregiver_female)
 
 df_caregiver_female <- map_dfr(all_files, read_immigration_caregiver_female)
+
+# View(df_caregiver_female)
 
 # 轉長表畫圖
 df_caregiver_female_long <- df_caregiver_female %>%
@@ -457,6 +465,60 @@ df_caregiver_female_long <- df_caregiver_female %>%
         names_to = "nationality",
         values_to = "n"
     )
+```
+
+### 統一資料格式 for 失聯移工 看護工X國籍 歷年按月分 不分性別
+
+```{r}
+
+read_immigration_caregiver <- function(filepath) {
+    
+    ym <- str_extract(filepath, "\\d{5}")
+    year_roc <- as.integer(str_sub(ym, 1, 3))
+    month <- as.integer(str_sub(ym, 4, 5))
+    year <- year_roc + 1911
+    
+    df <- read_excel(filepath, col_names = FALSE)
+    
+    col_names <- as.character(df[6, ])
+    caregiver_col <- which(str_detect(col_names, "看護工"))
+    if (length(caregiver_col) == 0) return(NULL)
+    
+    get_val <- function(row) {
+        as.numeric(df[[caregiver_col[1]]][row])
+    }
+    
+    tibble(
+        year        = year,
+        month       = month,
+        # 男(row) + 女(row+1) 加總
+        indonesia   = get_val(7)  + get_val(8),   # 印尼男+女
+        vietnam     = get_val(9)  + get_val(10),  # 越南男+女
+        philippines = get_val(11) + get_val(12),  # 菲律賓男+女
+        thailand    = get_val(13) + get_val(14)   # 泰國男+女
+    )
+}
+
+# 先測試三個檔案確認數字
+map_dfr(test_files, read_immigration_caregiver)
+
+# 跑全部 74 個 CSV
+df_caregiver_all <- map_dfr(all_files, read_immigration_caregiver)
+
+
+View(df_caregiver_all)
+
+# 轉長表
+df_caregiver_all_long <- df_caregiver_all %>%
+    mutate(date = as.Date(paste0(year, "-", month, "-01"))) %>% 
+    select(date, indonesia, vietnam, philippines, thailand) %>%
+    pivot_longer(
+        cols = -date,
+        names_to = "nationality",
+        values_to = "caregiver_missing"
+    )
+    
+View(df_caregiver_all_long)
 ```
 
 ## Plot
@@ -583,16 +645,158 @@ plot_ly(df_caregiver_female_long,
     )
 ```
 
+### 失聯移工 看護工X國籍 歷年按月分
 
-## Make news report
+```{r}
 
+plot_ly(df_caregiver_all_long,
+        x = ~date,
+        y = ~caregiver_missing,
+        color = ~nationality,
+        type = "scatter",
+        mode = "none",
+        stackgroup = "one",
+        fill = "tonexty") %>%
+    layout(
+        title = "2020-2026年 看護工失聯人數（按國籍）",
+        xaxis = list(title = ""),
+        yaxis = list(title = ""),
+        legend = list(title = list(text = "國籍"))
+    )
+```
 
-### 失聯移工
+```{r}
+plot_ly(df_caregiver_all_long,
+        x = ~date,
+        y = ~caregiver_missing,
+        color = ~nationality,
+        type = "scatter",
+        mode = "lines") %>%
+    layout(
+        title = "2020-2026年 看護工失聯人數（按國籍）",
+        xaxis = list(title = ""),
+        yaxis = list(title = ""),
+        legend = list(title = list(text = "國籍"))
+    )
+```
+
+# 引進移工在台人數 X 失聯移工
+
+Data Source:
+[勞動統計查詢網](https://statdb.mol.gov.tw/statiscla/webMain.aspx?sys=100&kind=10&type=1&funid=wqrymenu2&cparm1=wq64)、[移民署](https://www.immigration.gov.tw/5385/7344/7350/8943/?alias=settledown)
+
+移民署資料是相同的 74 個 CSV。
+
+勞動部的資料則必須從資料庫重新抓取，因為我先前只有抓年層級的，沒有按月；也欠缺國籍。
+
+此外，因目前新聞專題方向僅針對`失聯看護工`，因此我現階段只有先針對移民署與勞動部的`看護工`進行
+Merge 處理，計算失聯率。
+
+另因勞動部資料庫中有進行`性別`分類的項目，僅可以選擇`社福移工`此大類（即看護工 +
+家庭幫傭），無法只抓看護工。考量移民署的失聯看護工在 2026 年 2
+月資料中，男性失聯看護工僅占約 1.7
+%，因此決定拋棄原先僅看失聯女性看護工的做法，改成看**不分性別的失聯看護工**，如此也可解決勞動部資料欠缺的問題。
+
+因此，以下的勞動部資料為： `按開放項目及國籍分` 點選 `看護工`
+，並選取四個國籍（印尼、越南、菲律賓、泰國）後，對齊移民署的年份月份，所載下來的資料。
+
+## 讀取勞動部看護工資料
+
+```{r}
+labor_caregiver <- read_csv(
+    "data/勞動部_10901_11502_有效看護工_按國籍.csv",
+    locale = locale(encoding = "Big5")) %>%
+    
+    mutate(
+        year  = as.integer(str_extract(統計期, "\\d{3}")) + 1911,
+        month = as.integer(str_extract(統計期, "(?<= )\\d{1,2}(?=月)")),
+        nationality = case_when(
+            國籍別 == "印尼" ~ "indonesia",
+            國籍別 == "越南" ~ "vietnam",
+            國籍別 == "菲律賓" ~ "philippines",
+            國籍別 == "泰國" ~ "thailand"
+        )) %>%
+    
+    rename(caregiver_legal = `社福移工/看護工`) %>% 
+    
+    select(year, month, nationality, caregiver_legal) 
+
+head(labor_caregiver)
+View(labor_caregiver)
+```
+
+## 合併移民署與勞動部資料
+
+*失聯率 = 失聯看護工人數 /（合法在台看護工人數 + 失聯看護工人數）× 100%*
+
+兩個資料來源均為「每月底當下的人數」，而非當月新增人數：
+- 移民署：每月底仍處於失聯狀態的看護工人數（按國籍）
+- 勞動部：每月底持有有效聘僱許可、合法在台的看護工人數（按國籍）
+
+勞動部「有效聘僱許可移工」不含聘僱許可失效移工（包含行蹤不明及聘僱關係終止），因此本分析以合法在台人數加上移民署失聯人數作為分母修正。
+
+```{r}
+# df_caregiver_rate <- df_caregiver_all_long %>%
+#     left_join(labor_caregiver, by = c("year", "month", "nationality")) %>% 
+#     
+#     mutate(
+#         # 分母 = 勞動部有效聘僱 + 移民署失聯
+#         total_ever = caregiver_legal + caregiver_missing,
+#         missing_rate = caregiver_missing / total_ever * 100
+#     ) 
+
+df_caregiver_rate <- df_caregiver_all_long %>%
+    mutate(
+        year  = as.integer(format(date, "%Y")),
+        month = as.integer(format(date, "%m"))
+    ) %>%
+    left_join(labor_caregiver, by = c("year", "month", "nationality")) %>%
+    mutate(
+        total_ever   = caregiver_legal + caregiver_missing,
+        missing_rate = caregiver_missing / total_ever * 100
+    )
+
+head(df_caregiver_rate)
+View(df_caregiver_rate)
+```
+
+## Plot
+
+```{r}
+df_caregiver_rate %>%
+    mutate(
+        date = as.Date(paste0(year, "-", month, "-01")),
+        missing_fmt = format(caregiver_missing, big.mark = ","),
+        legal_fmt = format(caregiver_legal, big.mark = ",")
+    ) %>%
+    plot_ly(
+        x = ~date,
+        y = ~missing_rate,
+        color = ~nationality,
+        type = "scatter",
+        mode = "lines",
+        hovertemplate = ~paste0(
+            format(date, "%Y年%m月"), "<br>",
+            "失聯率：", round(missing_rate, 1), "%<br>",
+            "失聯看護工：", missing_fmt, " 人<br>",
+            "有效聘僱看護工：", legal_fmt, " 人",
+            "<extra></extra>"
+        )
+    ) %>%
+    layout(
+        title = "2020-2026年 看護工失聯率（按國籍）",
+        xaxis = list(title = ""),
+        yaxis = list(title = ""),
+        legend = list(title = list(text = "國籍"))
+    )
+
+```
+
+# Make news report
+
+## 失聯移工
 
 1.  失聯移工總數持續上升，2026年已接近 10 萬
 2.  越南人最多，這跟報導者一致
 3.  製造業最多，這跟報導者一致
 4.  看護工失聯人數第二高，女性失聯看護工主要來自印尼、其次越南
-
-
-### 中階技術人力
