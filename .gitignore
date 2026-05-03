@@ -1,5 +1,9 @@
 # R 相關
 .Rhistory
 .RData
-.Rproj.user/"data/�|���Ψ�/" 
-"data/SRDA/" 
+.Rproj.user/
+
+# 資料夾
+data/尚未用到/
+data/SRDA/
+文獻/
